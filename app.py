@@ -391,78 +391,178 @@ elif page == "Student Registration":
                 st.error(f"Could not import workbook: {e}")
 
 elif page == "Attendance Marking":
-    st.title("Daily Attendance")
+    st.title("Weekly Attendance Marking")
     term = current_term()
     if not term:
         st.warning("The administrator must configure an academic term first.")
         st.stop()
-    a,b,c = st.columns(3)
-    grade = a.selectbox("Grade", GRADES, key="att_grade")
+
     term_start = date.fromisoformat(term["start_date"])
     term_end = date.fromisoformat(term["end_date"])
-    # Streamlit requires the selected/default date to fall within min_value and max_value.
-    # Clamp today's date to the active term so future or past terms do not crash the page.
-    default_mark_date = min(max(date.today(), term_start), term_end)
-    mark_date = b.date_input(
-        "Attendance date",
-        value=default_mark_date,
+    a, b = st.columns(2)
+    grade = a.selectbox("Grade", GRADES, key="att_grade")
+    chosen_day = b.date_input(
+        "Choose any date in the week",
+        value=min(max(date.today(), term_start), term_end),
         min_value=term_start,
         max_value=term_end,
+        key="attendance_week_day",
+        help="The system will display the Monday–Friday week containing this date."
     )
-    session = c.selectbox("Session", ["Morning","Afternoon"])
+    week_start = chosen_day - timedelta(days=chosen_day.weekday())
+    week_end = week_start + timedelta(days=4)
+    st.caption(
+        f"{grade} · Week: {week_start.strftime('%d %b %Y')} to "
+        f"{week_end.strftime('%d %b %Y')} · {term['academic_year']} · {term['term_name']}"
+    )
     students = get_students(grade, active_only=True)
     if students.empty:
         st.info("There are no active students in this grade.")
     else:
+        weekday_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+        slot_columns = []
+        for offset, day_name in enumerate(weekday_names):
+            day_date = week_start + timedelta(days=offset)
+            if term_start <= day_date <= term_end:
+                slot_columns.extend([
+                    (f"{day_name} AM", day_date, "Morning"),
+                    (f"{day_name} PM", day_date, "Afternoon"),
+                ])
+
         with db() as con:
-            existing = con.execute("""SELECT student_id,status FROM attendance
-            WHERE attendance_date=? AND session=?""", (mark_date.isoformat(),session)).fetchall()
-        old = {r["student_id"]:r["status"] for r in existing}
-        st.caption(f"{grade} · {mark_date.strftime('%A, %d %B %Y')} · {session}")
-        with st.form("attendance_form"):
-            marks = {}
-            for _, s in students.iterrows():
-                col1,col2 = st.columns([3,1])
-                col1.write(f"**{s['admission_no']} — {s['surname']}, {s['first_name']}**")
-                marks[int(s["id"])] = col2.selectbox(
-                    f"Status for {s['first_name']} {s['surname']}",
-                    STATUSES, index=STATUSES.index(old.get(int(s["id"]),"Present")),
-                    key=f"status_{s['id']}", label_visibility="collapsed")
-            save = st.form_submit_button(f"Save {session.lower()} attendance", type="primary")
-        if save:
-            save_attendance(mark_date,grade,session,marks,user["display_name"])
-            st.success(f"{session} attendance saved for {len(marks)} students.")
+            existing = con.execute(
+                """SELECT student_id, attendance_date, session, status FROM attendance
+                   WHERE attendance_date BETWEEN ? AND ?""",
+                (max(week_start, term_start).isoformat(), min(week_end, term_end).isoformat())
+            ).fetchall()
+        old = {(int(r["student_id"]), r["attendance_date"], r["session"]): r["status"] for r in existing}
+
+        table_rows = []
+        for _, student in students.iterrows():
+            record = {
+                "Admission No.": student["admission_no"],
+                "Surname": student["surname"],
+                "First Name": student["first_name"],
+            }
+            for label, day_date, session_name in slot_columns:
+                record[label] = old.get(
+                    (int(student["id"]), day_date.isoformat(), session_name), "Not marked"
+                )
+            table_rows.append(record)
+
+        editable = pd.DataFrame(table_rows, index=students["id"].astype(int).tolist())
+        st.info(
+            "Choose a status for each morning and afternoon session. "
+            "Present and Late each count as 0.5 day; Absent and Excused count as 0 days. "
+            "Leave a cell as Not marked if that session has not yet been recorded."
+        )
+        column_config = {
+            "Admission No.": st.column_config.TextColumn(disabled=True),
+            "Surname": st.column_config.TextColumn(disabled=True),
+            "First Name": st.column_config.TextColumn(disabled=True),
+        }
+        for label, _, _ in slot_columns:
+            column_config[label] = st.column_config.SelectboxColumn(
+                label, options=["Not marked"] + STATUSES, required=True
+            )
+
+        with st.form("weekly_attendance_form"):
+            edited = st.data_editor(
+                editable,
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_config,
+                disabled=["Admission No.", "Surname", "First Name"],
+                key=f"weekly_editor_{grade}_{week_start.isoformat()}"
+            )
+            save_week = st.form_submit_button("Save weekly attendance", type="primary")
+
+        if save_week:
+            saved_count = 0
+            for label, day_date, session_name in slot_columns:
+                marks = {}
+                for student_id, row in edited.iterrows():
+                    status_value = row.get(label, "Not marked")
+                    if status_value in STATUSES:
+                        marks[int(student_id)] = status_value
+                if marks:
+                    save_attendance(day_date, grade, session_name, marks, user["display_name"])
+                    saved_count += len(marks)
+            st.success(f"Saved {saved_count} student-session entries for this Monday–Friday week.")
+            st.rerun()
 
 elif page == "Attendance Balances":
-    st.title("Attendance Balances")
+    st.title("Weekly & Term Attendance Balances")
     term = current_term()
     if not term:
         st.warning("The administrator must configure an academic term first.")
         st.stop()
-    grade = st.selectbox("Grade", ["All grades"] + GRADES, key="balance_grade")
-    students = get_students(None if grade=="All grades" else grade, active_only=False)
+
+    term_start = date.fromisoformat(term["start_date"])
+    term_end = date.fromisoformat(term["end_date"])
+    a, b = st.columns(2)
+    grade = a.selectbox("Grade", ["All grades"] + GRADES, key="balance_grade")
+    chosen_day = b.date_input(
+        "Choose any date in the week",
+        value=min(max(date.today(), term_start), term_end),
+        min_value=term_start,
+        max_value=term_end,
+        key="balance_week_day",
+        help="The system calculates Monday to Friday for the selected week."
+    )
+    week_start = chosen_day - timedelta(days=chosen_day.weekday())
+    week_end = week_start + timedelta(days=4)
+    week_query_start = max(week_start, term_start)
+    week_query_end = min(week_end, term_end)
+    students = get_students(None if grade == "All grades" else grade, active_only=False)
     rows = []
-    for _, s in students.iterrows():
-        units, present_sessions, absent_sessions, excused_sessions = attendance_totals(
-            s["id"],term["start_date"],term["end_date"])
+    for _, student in students.iterrows():
+        week_units, week_present, week_absent, week_excused = attendance_totals(
+            int(student["id"]), week_query_start.isoformat(), week_query_end.isoformat()
+        )
+        term_units, term_present, term_absent, term_excused = attendance_totals(
+            int(student["id"]), term["start_date"], term["end_date"]
+        )
         with db() as con:
-            b = con.execute("""SELECT brought_forward FROM balances
-            WHERE student_id=? AND academic_year=? AND term_name=?""",
-            (int(s["id"]),term["academic_year"],term["term_name"])).fetchone()
-        brought = float(b["brought_forward"]) if b else 0.0
-        rows.append({"Admission No.":s["admission_no"],"Surname":s["surname"],
-                     "First Name":s["first_name"],"Grade":s["current_grade"],
-                     "This Term (days)":units,"Brought Forward":brought,
-                     "Total Balance (days)":brought+units,
-                     "Present Sessions":present_sessions,"Absent Sessions":absent_sessions})
+            balance = con.execute(
+                """SELECT brought_forward FROM balances
+                   WHERE student_id=? AND academic_year=? AND term_name=?""",
+                (int(student["id"]), term["academic_year"], term["term_name"])
+            ).fetchone()
+        brought = float(balance["brought_forward"]) if balance else 0.0
+        rows.append({
+            "Admission No.": student["admission_no"],
+            "Surname": student["surname"],
+            "First Name": student["first_name"],
+            "Grade": student["current_grade"],
+            "This Week (days)": week_units,
+            "Term to Date (days)": term_units,
+            "Brought Forward (days)": brought,
+            "Cumulative Balance (days)": brought + term_units,
+            "Present Sessions This Week": week_present,
+            "Absent Sessions This Week": week_absent,
+            "Excused Sessions This Week": week_excused,
+        })
     result = pd.DataFrame(rows)
-    st.caption(f"{term['academic_year']} · {term['term_name']}")
-    st.dataframe(result,use_container_width=True,hide_index=True)
-    st.download_button("Download attendance balances (Excel)",
-        result.to_csv(index=False).encode("utf-8"),"attendance_balances.csv","text/csv")
+    st.caption(
+        f"{term['academic_year']} · {term['term_name']} · Week "
+        f"{week_start.strftime('%d %b %Y')} to {week_end.strftime('%d %b %Y')}"
+    )
+    st.info(
+        "A full day is 1.0. Each Present or Late session adds 0.5 day. "
+        "The cumulative balance is brought-forward days plus all attendance earned so far in the term."
+    )
+    st.dataframe(result, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download weekly attendance balances (CSV)",
+        result.to_csv(index=False).encode("utf-8"),
+        file_name=f"weekly_attendance_balances_{week_start.isoformat()}.csv",
+        mime="text/csv"
+    )
 
 elif page == "Registers & Reports":
     st.title("Registers & Printable Reports")
+    st.caption("Term totals remain available here; use Attendance Balances for the selected Monday–Friday weekly breakdown.")
     term = current_term()
     if not term:
         st.warning("The administrator must configure an academic term first.")
