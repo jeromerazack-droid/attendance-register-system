@@ -398,7 +398,17 @@ elif page == "Attendance Marking":
         st.stop()
     a,b,c = st.columns(3)
     grade = a.selectbox("Grade", GRADES, key="att_grade")
-    mark_date = b.date_input("Attendance date", value=date.today(), min_value=date.fromisoformat(term["start_date"]), max_value=date.fromisoformat(term["end_date"]))
+    term_start = date.fromisoformat(term["start_date"])
+    term_end = date.fromisoformat(term["end_date"])
+    # Streamlit requires the selected/default date to fall within min_value and max_value.
+    # Clamp today's date to the active term so future or past terms do not crash the page.
+    default_mark_date = min(max(date.today(), term_start), term_end)
+    mark_date = b.date_input(
+        "Attendance date",
+        value=default_mark_date,
+        min_value=term_start,
+        max_value=term_end,
+    )
     session = c.selectbox("Session", ["Morning","Afternoon"])
     students = get_students(grade, active_only=True)
     if students.empty:
